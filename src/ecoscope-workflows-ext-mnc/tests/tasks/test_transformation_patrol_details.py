@@ -116,3 +116,60 @@ def test_validates_as_a_task():
     events = _events([("e1", "2026-05-01T06:00:00Z", "patrol_info", NEW_FORM, ["p1"])])
     out = task(get_patrol_details).validate().call(patrol_legs=_legs([]), events=events)
     assert list(out["patrol_id"]) == ["p1"]
+
+
+CHOICES = pd.DataFrame(
+    [
+        ("patrol_transport", "vehicle", "Vehicle"),
+        ("patrol_purpose", "night", "Night"),
+        ("patrol_purpose", "human_wildlife_conflict_response", "HWC response"),
+        ("patrol_purpose", "cattle_monitoring", "Cattle monitoring"),
+        ("Employee_list", "kipingot_korio", "Kimingot Korio"),
+        ("Employee_list", "Ranger_B", "Ranger Bee"),
+        ("Employee_list", "ranger_b_old", "Ranger Bee"),
+    ],
+    columns=["field", "value", "display"],
+)
+
+
+def test_choice_names_name_codes_from_record_and_forms_alike():
+    legs = _legs(
+        [
+            (
+                "p1",
+                "2026-12-01T05:00:00Z",
+                {"transport_type": "vehicle", "patrol_purpose": "night", "participants": ["kipingot_korio"]},
+            )
+        ]
+    )
+    form = {
+        "patrolinfomation_participants": ["kipingot_korio", "ranger_b"],
+        "patrolinfomation_patrolpurpose": "human_wildlife_conflict_response",
+        "patrolinfomation_transporttype": "vehicle",
+    }
+    events = _events([("e1", "2026-11-01T06:00:00Z", "patrol_info", form, ["p2"])])
+    out = get_patrol_details(patrol_legs=legs, events=events, choice_names=CHOICES).set_index("patrol_id")
+    assert out.loc["p1", "participants"] == ["Kimingot Korio"]
+    assert out.loc["p2", "participants"] == ["Kimingot Korio", "Ranger Bee"]  # matched ignoring case
+    assert out.loc["p2", "patrol_purpose"] == "HWC response"
+    assert out.loc["p1", "transport_type"] == "Vehicle"
+
+
+def test_codes_no_list_names_fall_back_and_same_name_is_listed_once():
+    form = {"participants": ["ranger_b_old", "Ranger_B", "new_person"], "patrol_purpose": "snare_sweep"}
+    events = _events([("e1", "2026-03-01T06:00:00Z", "patrol_information", form, ["p1"])])
+    row = get_patrol_details(patrol_legs=_legs([]), events=events, choice_names=CHOICES).iloc[0]
+    assert row["participants"] == ["Ranger Bee", "New Person"]
+    assert row["patrol_purpose"] == "Snare Sweep"
+    kept = get_patrol_details(patrol_legs=_legs([]), events=events, choice_names=CHOICES, readable_codes=False).iloc[0]
+    assert kept["patrol_purpose"] == "snare_sweep"
+
+
+def test_choice_names_validate_as_a_task():
+    from wt_task import task
+
+    events = _events(
+        [("e1", "2026-05-01T06:00:00Z", "patrol_info", {"patrolinfomation_patrolpurpose": "night"}, ["p1"])]
+    )
+    out = task(get_patrol_details).validate().call(patrol_legs=_legs([]), events=events, choice_names=CHOICES)
+    assert out.iloc[0]["patrol_purpose"] == "Night"

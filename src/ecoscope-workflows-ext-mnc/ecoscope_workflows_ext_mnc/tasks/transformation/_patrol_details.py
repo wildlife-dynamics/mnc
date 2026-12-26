@@ -11,7 +11,9 @@ over time:
 - since December 2026, the patrol record itself: each leg's ``patrol_segment_details`` holds
   ``participants``, ``patrol_purpose`` and ``transport_type``.
 
-The event forms are linked to their patrol through the event's ``patrols`` list.
+The event forms are linked to their patrol through the event's ``patrols`` list. All three store
+choice codes (``cattle_monitoring``, ``jane_doe``) from the same EarthRanger choice lists, so one
+lookup (``get_choice_names``) names them all.
 """
 
 import json
@@ -20,6 +22,7 @@ from typing import Annotated, Any, cast
 import pandas as pd
 from ecoscope.platform.annotations import AnyDataFrame
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 from wt_registry import register
 
 FIELDS = ("transport_type", "patrol_purpose", "participants")
@@ -33,6 +36,13 @@ FIELD_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 DEFAULT_FORM_EVENT_TYPES = ["patrol_info", "patrol_information"]
+
+# The EarthRanger choice list behind each field, on the patrol record and on both forms.
+DEFAULT_CHOICE_FIELDS = {
+    "transport_type": "patrol_transport",
+    "patrol_purpose": "patrol_purpose",
+    "participants": "Employee_list",
+}
 
 SOURCE_RECORD = "Patrol record"
 SOURCE_FORM = "Patrol info form"
@@ -91,6 +101,37 @@ def readable_code(value: Any) -> Any:
     if not isinstance(value, str) or not value.strip():
         return value
     return " ".join(value.replace("_", " ").split()).title()
+
+
+def _namer(choice_names: pd.DataFrame | None, choice_fields: dict[str, str], readable_codes: bool):
+    """A function (field, code) -> name: the choice list's display name, matched exactly and then
+    ignoring case, else the code made readable (or left as stored)."""
+    exact: dict[tuple[str, str], str] = {}
+    loose: dict[tuple[str, str], str] = {}
+    if choice_names is not None and not choice_names.empty:
+        for field, value, display in zip(choice_names["field"], choice_names["value"], choice_names["display"]):
+            exact.setdefault((str(field), str(value)), str(display))
+            loose.setdefault((str(field), str(value).strip().casefold()), str(display))
+
+    def name(field: str, value: Any) -> Any:
+        if not isinstance(value, str) or not value.strip():
+            return value
+        list_name = choice_fields.get(field)
+        if list_name is not None:
+            found = exact.get((list_name, value)) or loose.get((list_name, value.strip().casefold()))
+            if found:
+                return found
+        return readable_code(value) if readable_codes else value
+
+    return name
+
+
+def _unique(values: list) -> list:
+    out: list = []
+    for value in values:
+        if value not in out:
+            out.append(value)
+    return out
 
 
 def _record_rows(patrol_legs: pd.DataFrame) -> list[dict]:
@@ -154,8 +195,23 @@ def get_patrol_details(
     ] = DEFAULT_FORM_EVENT_TYPES,
     readable_codes: Annotated[
         bool,
-        Field(description="Show choice codes as labels (cattle_monitoring becomes Cattle Monitoring)."),
+        Field(
+            description="Show a code that no choice list names as a label (cattle_monitoring becomes "
+            "Cattle Monitoring)."
+        ),
     ] = True,
+    choice_names: Annotated[
+        AnyDataFrame | SkipJsonSchema[None],
+        Field(
+            description="The names of the codes, as returned by get_choice_names (field, value, display). "
+            "Leave empty to make the codes readable instead.",
+            exclude=True,
+        ),
+    ] = None,
+    choice_fields: Annotated[
+        dict[str, str],
+        Field(description="The choice list that names each field: transport_type, patrol_purpose, participants."),
+    ] = DEFAULT_CHOICE_FIELDS,
 ) -> AnyDataFrame:
     """One row per patrol with its transport type, patrol purpose and participants.
 
@@ -163,6 +219,10 @@ def get_patrol_details(
     patrol's earliest patrol info form (old or new form). Participants are the people named in
     the record and in every form linked to the patrol, each once, in the order first seen.
     Patrols with no details anywhere are left out.
+
+    Codes are named from ``choice_names`` (EarthRanger's display names, e.g. ``hwc_response`` as
+    "HWC response"), whichever source they came from; a code no list names is made readable when
+    ``readable_codes`` is set.
 
     Returns:
         Columns ``patrol_id``, ``transport_type``, ``patrol_purpose``, ``participants`` (a list)
@@ -211,8 +271,10 @@ def get_patrol_details(
         ],
         columns=OUTPUT_COLUMNS,
     )
-    if readable_codes and not out.empty:
-        out["transport_type"] = out["transport_type"].map(readable_code)
-        out["patrol_purpose"] = out["patrol_purpose"].map(readable_code)
-        out["participants"] = out["participants"].map(lambda people: [readable_code(p) for p in people])
+    if not out.empty:
+        name = _namer(cast(pd.DataFrame, choice_names), choice_fields, readable_codes)
+        out["transport_type"] = out["transport_type"].map(lambda v: name("transport_type", v))
+        out["patrol_purpose"] = out["patrol_purpose"].map(lambda v: name("patrol_purpose", v))
+        # Two codes can carry the same name; each person is listed once.
+        out["participants"] = out["participants"].map(lambda people: _unique([name("participants", p) for p in people]))
     return cast(AnyDataFrame, out.reset_index(drop=True))
