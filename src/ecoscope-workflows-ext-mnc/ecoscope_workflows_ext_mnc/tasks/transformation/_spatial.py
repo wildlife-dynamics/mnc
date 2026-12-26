@@ -1,7 +1,7 @@
 from wt_registry import register
 from pydantic import Field
 from typing import Annotated, Literal, List, Dict
-from ecoscope.platform.annotations import AnyDataFrame, AnyGeoDataFrame
+from ecoscope.platform.annotations import AnyDataFrame
 
 
 @register()
@@ -36,25 +36,3 @@ def build_legend_values_from_column(
         return f"rgba({int(r)}, {int(g)}, {int(b)}, {a / 255})"
 
     return [{"label": str(row[label_column]), "color": _to_css(row[color_column])} for _, row in lookup.iterrows()]
-
-
-@register()
-def fix_invalid_geometries(
-    gdf: Annotated[
-        AnyGeoDataFrame,
-        Field(description="GeoDataFrame whose geometries should be repaired."),
-    ],
-) -> AnyGeoDataFrame:
-    """Repair invalid geometries (e.g. self-intersecting polygons) in place.
-
-    Digitized boundary/shapefile data commonly contains topologically invalid
-    geometries that raise a GEOSException ("TopologyException: side location
-    conflict...") when passed to operations like `union_all()`. This runs
-    shapely's `make_valid()` over any invalid geometry and leaves valid ones
-    untouched.
-    """
-    gdf = gdf.copy()
-    invalid = ~gdf.geometry.is_valid
-    if invalid.any():
-        gdf.loc[invalid, gdf.geometry.name] = gdf.loc[invalid, gdf.geometry.name].make_valid()
-    return gdf

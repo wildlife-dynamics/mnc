@@ -41,8 +41,8 @@ root = "../.."
 
 [tool.pixi.workspace]
 channels = [
-    "https://prefix.dev/ecoscope-workflows-custom", # our custom channel, you can add your own
-    "https://prefix.dev/ecoscope-workflows",        # the main ecoscope-workflows channel
+    "https://repo.prefix.dev/ecoscope-workflows-custom", # our custom channel, you can add your own
+    "https://repo.prefix.dev/ecoscope-workflows",       # the main ecoscope-workflows channel
     "conda-forge",
 ]
 
@@ -64,8 +64,8 @@ tomli-w = "*"
 geopandas="*"
 shapely = "*"
 numpy="2,<2.1"
-ecoscope-workflows-ext-custom = "0.1.0rc14.*"
-ecoscope-workflows-ext-ste = "0.0.0rc1.*"
+ecoscope-platform = "2.52.*"
+ecoscope-workflows-ext-custom = "0.4.2.*"
 docxtpl="*"
 playwright="*"
 setuptools="81.0.0.*"

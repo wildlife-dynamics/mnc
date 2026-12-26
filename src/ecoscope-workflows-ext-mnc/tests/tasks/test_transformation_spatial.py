@@ -1,11 +1,6 @@
-import geopandas as gpd
 import pandas as pd
-from shapely.geometry import Polygon
 
-from ecoscope_workflows_ext_mnc.tasks.transformation._spatial import (
-    build_legend_values_from_column,
-    fix_invalid_geometries,
-)
+from ecoscope_workflows_ext_mnc.tasks.transformation._spatial import build_legend_values_from_column
 
 
 class TestBuildLegendValuesFromColumn:
@@ -48,36 +43,3 @@ class TestBuildLegendValuesFromColumn:
         df = pd.DataFrame({"label": ["Only"], "color": ["#abcdef"]})
         result = build_legend_values_from_column(df, label_column="label", color_column="color")
         assert result == [{"label": "Only", "color": "#abcdef"}]
-
-
-class TestFixInvalidGeometries:
-    """Test cases for fix_invalid_geometries."""
-
-    def test_valid_geometries_left_unchanged(self):
-        valid = Polygon([(0, 0), (0, 1), (1, 1), (1, 0)])
-        gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[valid])
-        result = fix_invalid_geometries(gdf)
-        assert result.geometry.is_valid.all()
-        assert result.geometry.iloc[0].equals(valid)
-
-    def test_invalid_geometry_is_repaired(self):
-        # Self-intersecting "bowtie" polygon.
-        bowtie = Polygon([(0, 0), (1, 1), (1, 0), (0, 1), (0, 0)])
-        assert not bowtie.is_valid
-        gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[bowtie])
-        result = fix_invalid_geometries(gdf)
-        assert result.geometry.is_valid.all()
-
-    def test_mixed_valid_and_invalid(self):
-        valid = Polygon([(0, 0), (0, 1), (1, 1), (1, 0)])
-        bowtie = Polygon([(0, 0), (1, 1), (1, 0), (0, 1), (0, 0)])
-        gdf = gpd.GeoDataFrame({"id": [1, 2]}, geometry=[valid, bowtie])
-        result = fix_invalid_geometries(gdf)
-        assert result.geometry.is_valid.all()
-        assert result.geometry.iloc[0].equals(valid)
-
-    def test_does_not_mutate_input(self):
-        bowtie = Polygon([(0, 0), (1, 1), (1, 0), (0, 1), (0, 0)])
-        gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[bowtie])
-        fix_invalid_geometries(gdf)
-        assert not gdf.geometry.iloc[0].is_valid

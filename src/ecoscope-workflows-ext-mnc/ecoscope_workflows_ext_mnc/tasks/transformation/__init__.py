@@ -1,21 +1,11 @@
-from ._tabular import (
-    remove_brackets_from_column,
-    convert_columns_to_int,
-    fill_missing_values,
-    replace_column_values,
-    order_categorical_by_number,
-    filter_notna,
-)
-from ._spatial import fix_invalid_geometries, build_legend_values_from_column
+from ._tabular import remove_brackets_from_column, filter_notna
+from ._spatial import build_legend_values_from_column
+from ._patrol_details import get_patrol_details
 
 
 __all__ = [
     "remove_brackets_from_column",
-    "convert_columns_to_int",
-    "fill_missing_values",
-    "fix_invalid_geometries",
-    "replace_column_values",
-    "order_categorical_by_number",
     "build_legend_values_from_column",
     "filter_notna",
+    "get_patrol_details",
 ]

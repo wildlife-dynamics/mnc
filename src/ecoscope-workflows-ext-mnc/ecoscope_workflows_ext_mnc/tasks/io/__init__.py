@@ -1,7 +1,8 @@
-from ._patrols import get_patrol_values, create_patrol_coverage_grid, compute_patrol_occupancy
+from ._package_files import MNC_FILES, load_mnc_file
+from ._patrols import compute_patrol_occupancy
 
 __all__ = [
-    "get_patrol_values",
-    "create_patrol_coverage_grid",
+    "MNC_FILES",
+    "load_mnc_file",
     "compute_patrol_occupancy",
 ]
