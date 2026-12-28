@@ -12,9 +12,13 @@ from wt_registry import register
 #     (columns name, grazing_zone, block; EPSG:4326).
 #   mnc_across_the_river_parcels.gpkg: the parcels across the Mara river
 #     (columns NAME, LEASE CODE, Across_riv; EPSG:32736).
+#   mara_north_event_template.docx: the overall report's Word template (docxtpl
+#     placeholders; see tasks/reporting/_overall_report.py). Kept as MNC gave it,
+#     embedded fonts included.
 MncFile = Literal[
     "mnc_conservancy.gpkg",
     "mnc_across_the_river_parcels.gpkg",
+    "mara_north_event_template.docx",
 ]
 MNC_FILES: tuple[str, ...] = get_args(MncFile)
 

@@ -32,6 +32,7 @@ requirements:
     - geopandas
     - shapely
     - docxtpl
+    - pillow
     - playwright
     - numpy
     - setuptools <=81.0.0

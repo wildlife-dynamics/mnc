@@ -1,564 +1,242 @@
+"""generate_mnc_report fills the packaged Word template from the overall report's files."""
+
+import re
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from docx import Document
+from PIL import Image
+from wt_task import task
+from wt_task.skip import SkipSentinel
 
-from ecoscope_workflows_ext_mnc.tasks.reporting._overall_report import generate_mnc_report
+from ecoscope_workflows_ext_mnc.tasks.io import load_mnc_file
+from ecoscope_workflows_ext_mnc.tasks.reporting._overall_report import (
+    IMAGES,
+    TABLES,
+    IMAGE_MAX_PX,
+    _drop_skipped,
+    _fit_image,
+    build_report_context,
+    generate_mnc_report,
+)
+
+TEMPLATE = "mara_north_event_template.docx"
+
+# Made-up outputs, shaped like the overall report's CSVs.
+CSVS = {
+    "events_per_day": pd.DataFrame({"Date": ["2026-07-01", "2026-07-02"], "Events": [40, 2]}),
+    "patrol_effort_by_transport": pd.DataFrame(
+        {
+            "Transport Type": ["Foot", "Motorbike", "Vehicle"],
+            "Patrols": [10, 4, 6],
+            "Distance (km)": [50.0, 120.0, 300.0],
+            "Time on Patrol (h)": [20.0, 6.0, 15.0],
+        }
+    ),
+    "patrol_effort_by_ranger": pd.DataFrame(
+        {"Ranger": ["Ranger A"], "Patrols": [3], "Distance (km)": [12.5], "Time on Patrol (h)": [4.0]}
+    ),
+    "patrol_coverage_by_conservancy": pd.DataFrame(
+        {
+            "Conservancy": ["Lemek", "Mara North Conservancy"],
+            "Area (km²)": [57.9, 350.9],
+            "Patrolled Area (km²)": [9.6, 231.3],
+            "Patrolled (%)": [16.49, 65.93],
+        }
+    ),
+    "patrols_by_purpose": pd.DataFrame({"Patrol Purpose": ["Night", "Routine"], "Patrols": [5, 15]}),
+    "cattle_counts": pd.DataFrame(
+        {"Date": ["2026-07-03"], "Zone 1": [120], "Zone 2/3": [None], "Zone 4": [80], "Total": [200]}
+    ),
+    "mobile_boma_movements_per_day": pd.DataFrame({"Date": ["2026-07-04"], "Boma Movements": [3]}),
+    "livestock_predation_events": pd.DataFrame(
+        {
+            "Date": ["2026-07-05", "2026-07-06"],
+            "Livestock Species": ["Cattle", "Goat"],
+            "Suspected Predator": ["Lion", "Hyena"],
+            "Livestock Affected": [1, 4],
+        }
+    ),
+    "wildlife_incidents_per_type": pd.DataFrame({"Incident": ["Fire", "Snare"], "Incidents": [2, 7]}),
+    "elephant_sightings_per_herd_type": pd.DataFrame(
+        {"Herd Type": ["Bachelor", "Mixed"], "Sightings": [4, 6], "Average Herd Size": [3.0, 12.5]}
+    ),
+    "buffalo_sightings_per_herd_type": pd.DataFrame(
+        {"Herd Type": ["Mixed"], "Sightings": [9], "Average Herd Size": [140.0]}
+    ),
+    "lion_sightings_per_pride": pd.DataFrame(
+        {
+            "Pride": ["Pride A", "Pride B", "Pride C", "Pride D", "Unknown"],
+            "Sightings": [5, 9, 9, 1, 30],
+            "Average Group Size": [4.0, 5.0, 6.0, 2.0, 3.0],
+        }
+    ),
+    "leopard_sightings_per_individual": pd.DataFrame(
+        {"Individual": ["Asha"], "Sightings": [3], "Average Group Size": [1.0]}
+    ),
+    "cheetah_sightings_per_individual": pd.DataFrame(
+        {"Individual": ["Jabari", "Unknown", "Zuri"], "Sightings": [2, 1, 4], "Average Group Size": [1.0, 2.0, 1.0]}
+    ),
+    "balloon_landings": pd.DataFrame(
+        {
+            "Date": ["2026-07-07"],
+            "Balloon company": ["Sky Co"],
+            "Clients staying at": [None],
+            "Passengers": [12],
+        }
+    ),
+    "airstrip_client_totals": pd.DataFrame(
+        {"Camp or lodge": ["Camp A", "Total"], "Arrivals": [3, 3], "Departures": [2, 2], "Total": [5, 5]}
+    ),
+    "airstrip_maintenance_log": pd.DataFrame({"Date": ["2026-07-08"], "Maintenance type": ["Grading"]}),
+}
+
+TIME_RANGE_KWARGS = dict(
+    since=datetime(2026, 7, 1, tzinfo=timezone.utc),
+    until=datetime(2026, 9, 30, tzinfo=timezone.utc),
+    timezone={"label": "UTC", "tzCode": "UTC", "name": "UTC", "utc": "+00:00"},
+)
 
 
-class FakeTimeRange:
-    """Duck-typed stand-in for ecoscope.platform.tasks.filter._filter.TimeRange."""
-
-    def __init__(self, since, until, time_format="%Y-%m-%d"):
-        self.since = since
-        self.until = until
-        self.time_format = time_format
+def _template_images() -> int:
+    """Pictures the template has of its own (the logo)."""
+    return len(Document(load_mnc_file(TEMPLATE)).inline_shapes)
 
 
 @pytest.fixture
-def template_path(tmp_path):
-    """A placeholder template file; DocxTemplate itself is mocked out."""
-    template_file = tmp_path / "template.docx"
-    template_file.touch()
-    return str(template_file)
+def outputs(tmp_path) -> list[str]:
+    """The made-up CSVs, plus a small PNG for every image in the template."""
+    paths = []
+    for stem, df in CSVS.items():
+        p = tmp_path / f"{stem}.csv"
+        df.to_csv(p, index=False)
+        paths.append(str(p))
+    for stem in IMAGES.values():
+        p = tmp_path / f"{stem}.png"
+        Image.new("RGB", (160, 90), "steelblue").save(p)
+        paths.append(str(p))
+    return paths
 
 
-@pytest.fixture
-def output_dir(tmp_path):
-    out = tmp_path / "output"
+def _text(path: str) -> str:
+    """All of the document's text, text boxes (the cover) included."""
+    body = Document(path).element.body
+    return "\n".join(t.text or "" for t in body.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"))
+
+
+def test_template_ships_with_ext_mnc():
+    path = Path(load_mnc_file(TEMPLATE))
+    assert path.suffix == ".docx"
+    assert path.stat().st_size > 100_000
+
+
+def test_context_maps_new_tables_onto_template_fields(outputs):
+    csvs = {Path(p).stem: p for p in outputs if p.endswith(".csv")}
+    ctx = build_report_context(csvs)
+
+    assert ctx["total_events"] == 42
+    assert (ctx["no_of_foot_patrols"], ctx["total_foot_patrol_distance"], ctx["total_foot_patrol_hours"]) == (
+        10,
+        50.0,
+        20.0,
+    )
+    assert ctx["average_foot_patrol_speed"] == 2.5  # 50 km over 20 h, not a sum of speeds
+    assert ctx["no_of_motor_patrols"] == 4
+    assert ctx["mara_conservancy_percentage"] == 65.9
+    assert ctx["patrol_efforts"] == [
+        {"participants": "Ranger A", "number_of_patrols": 3, "distance_km": 12.5, "duration_hours": 4}
+    ]
+    assert ctx["zone_stats"][0]["zone_2_3"] == ""  # an empty zone stays blank, not 0
+    assert ctx["no_of_cow_events"] == 1
+    assert ctx["total_livestock_predation_events"] == 2
+    assert ctx["no_of_boma_movements"] == 3
+    assert ctx["total_wildlife_incidents"] == 9
+    assert ctx["wildlife_incidents_summary"][1] == {"event_type": "Snare", "records": 7}
+    assert (ctx["no_of_elephant_events"], ctx["no_of_buffalo_sightings"], ctx["no_of_rhino_events"]) == (10, 9, 0)
+    # Unknown is left out of the most-seen lists; ties go by name.
+    assert ctx["common_lion_prides"] == "Pride B, Pride C, Pride A"
+    assert ctx["no_of_lion_events"] == 54
+    assert ctx["common_cheetah_individuals"] == "Zuri, Jabari"
+    assert ctx["no_of_cheetahs"] == 2
+    # "# Observations (%)": sightings and their share of all cheetah sightings (7).
+    assert [r["observations"] for r in ctx["individual_cheetah_summary"]] == ["2 (29%)", "1 (14%)", "4 (57%)"]
+    assert ctx["balloon_observations"][0]["where_are_clients_staying"] == ""
+    assert ctx["airstrip_observations"][-1]["camp_lodge"] == "Total"
+    assert ctx["airline_complaint_observations"] == []
+
+
+def test_missing_tables_give_empty_tables_and_zeros():
+    ctx = build_report_context({})
+    for loop in TABLES:
+        assert ctx[loop] == []
+    assert ctx["total_events"] == 0
+    assert ctx["common_lion_prides"] == "N/A"
+    assert ctx["average_vehicle_patrol_speed"] == 0.0
+
+
+def test_skipped_outputs_are_dropped():
+    skip = SkipSentinel()
+    assert _drop_skipped(skip) == []
+    assert _drop_skipped(["a.csv", skip, ["b.png", skip]]) == ["a.csv", ["b.png"]]
+
+
+def test_pictures_are_sized_for_the_page(tmp_path):
+    # A big, noisy picture (like a satellite map) is shrunk and saved as JPEG ...
+    out = tmp_path / "out"
     out.mkdir()
-    return out
+    noisy = tmp_path / "map.png"
+    Image.effect_noise((3000, 2000), 80).convert("RGBA").save(noisy)
+    fitted = Path(_fit_image(str(noisy), out))
+    assert fitted.suffix == ".jpg"
+    with Image.open(fitted) as im:
+        assert im.size == (IMAGE_MAX_PX, round(2000 * IMAGE_MAX_PX / 3000))
+    # ... while a small, flat chart keeps its size and stays PNG.
+    chart = tmp_path / "chart.png"
+    Image.new("RGB", (800, 400), "white").save(chart)
+    fitted = Path(_fit_image(str(chart), out))
+    assert fitted.suffix == ".png"
+    with Image.open(fitted) as im:
+        assert im.size == (800, 400)
 
 
-def write_csv(output_dir, stem, df):
-    df.to_csv(Path(output_dir) / f"{stem}.csv", index=False)
+def test_report_renders_from_the_packaged_template(outputs, tmp_path):
+    from ecoscope.platform.tasks.filter._filter import TimeRange
 
-
-def write_baseline_optional_csvs(output_dir):
-    """Populate the optional CSVs covering lion/leopard/cheetah/cattle/
-    balloon/airstrip-maintenance data, used by tests that want that part
-    of the context populated with real values rather than the "missing
-    CSV" defaults exercised in TestGenerateMncReportOptionalCsvsMissing.
-    """
-    write_csv(output_dir, "overall_lion_summary_table", pd.DataFrame({"observations": [5], "Pride": ["Some Pride"]}))
-    write_csv(output_dir, "overall_leopard_summary_table", pd.DataFrame({"observations": [3], "Individuals": ["Leo"]}))
-    write_csv(
-        output_dir, "overall_cheetah_summary_table", pd.DataFrame({"observations": [2], "Individuals": ["Chester"]})
+    out_dir = tmp_path / "results"
+    out_dir.mkdir()
+    path = (
+        task(generate_mnc_report)
+        .validate()
+        .call(
+            template_path=load_mnc_file(TEMPLATE),
+            files=[outputs[:5], *outputs[5:], SkipSentinel()],
+            root_path=out_dir.as_uri(),
+            time_range=TimeRange(**TIME_RANGE_KWARGS),
+            generated_by="Test",
+            filename="report.docx",
+        )
     )
-    write_csv(
-        output_dir,
-        "total_cattle_count_summary_table",
-        pd.DataFrame({"Date": ["2024-01-01"], "Total": [10], "Zone 1": [5], "Zone 2/3": [3], "Zone 4": [2]}),
+    assert Path(path) == out_dir / "report.docx"
+
+    text = _text(path)
+    assert not re.search(r"\{\{|\{%", text), "a placeholder was left unfilled"
+    assert "01 Jul 2026 to 30 Sep 2026" in text
+    assert "Pride B, Pride C, Pride A" in text
+    assert "Ranger A" in text and "Camp A" in text and "Grading" in text
+    assert "65.9" in text
+
+    doc = Document(path)
+    assert len(doc.inline_shapes) == _template_images() + len(IMAGES)
+
+
+def test_report_renders_with_nothing_but_the_template(tmp_path):
+    path = (
+        task(generate_mnc_report)
+        .validate()
+        .call(template_path=load_mnc_file(TEMPLATE), files=[], root_path=tmp_path.as_uri())
     )
-    write_csv(
-        output_dir,
-        "balloon_landing_summary_table",
-        pd.DataFrame(
-            {
-                "Date": ["2024-01-01"],
-                "Balloon Company": ["Acme"],
-                "Where Are Clients Staying": ["Camp"],
-                "No Of Passengers": [4],
-            }
-        ),
-    )
-    write_csv(
-        output_dir,
-        "airstrip_maintenance_summary_table",
-        pd.DataFrame({"Date": ["2024-01-01"], "Maintenance Type": ["Grading"]}),
-    )
-
-
-@pytest.fixture
-def full_output_dir(output_dir):
-    """output_dir pre-seeded with the baseline optional CSVs (see
-    write_baseline_optional_csvs).
-    """
-    write_baseline_optional_csvs(output_dir)
-    return output_dir
-
-
-def render_context(mock_docx_template, mock_doc_instance):
-    return mock_doc_instance.render.call_args[0][0]
-
-
-@patch("ecoscope_workflows_ext_mnc.tasks.reporting._overall_report.DocxTemplate")
-class TestGenerateMncReportValidation:
-    """Path validation happens before DocxTemplate is touched."""
-
-    def test_empty_template_path_raises(self, mock_docx_template, output_dir):
-        with pytest.raises(ValueError, match="template_path"):
-            generate_mnc_report(template_path="   ", output_dir=str(output_dir))
-
-    def test_empty_output_dir_raises(self, mock_docx_template, template_path):
-        with pytest.raises(ValueError, match="output_directory"):
-            generate_mnc_report(template_path=template_path, output_dir="   ")
-
-    def test_missing_template_file_raises(self, mock_docx_template, tmp_path, output_dir):
-        missing = tmp_path / "does_not_exist.docx"
-        with pytest.raises(FileNotFoundError):
-            generate_mnc_report(template_path=str(missing), output_dir=str(output_dir))
-
-    def test_output_dir_is_created_if_missing(self, mock_docx_template, template_path, tmp_path):
-        new_dir = tmp_path / "brand_new"
-        assert not new_dir.exists()
-
-        generate_mnc_report(template_path=template_path, output_dir=str(new_dir))
-
-        assert new_dir.exists()
-
-
-@patch("ecoscope_workflows_ext_mnc.tasks.reporting._overall_report.InlineImage")
-@patch("ecoscope_workflows_ext_mnc.tasks.reporting._overall_report.DocxTemplate")
-class TestGenerateMncReportContext:
-    """Verifies the render context built from files discovered in output_dir.
-
-    All tests here use full_output_dir (pre-seeded with the baseline
-    optional CSVs) rather than the bare output_dir fixture, since without
-    them generate_mnc_report raises before completing — see
-    TestGenerateMncReportKnownFragility.
-    """
-
-    def test_render_and_save_called_with_defaults_when_dir_is_empty(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        result_path = generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        mock_docx_template.assert_called_once_with(template_path)
-        mock_doc_instance.render.assert_called_once()
-        mock_doc_instance.save.assert_called_once()
-        assert result_path == mock_doc_instance.save.call_args[0][0]
-        assert str(result_path).startswith(str(full_output_dir))
-        assert str(result_path).endswith(".docx")
-
-    def test_default_filename_pattern(self, mock_docx_template, mock_inline_image, template_path, full_output_dir):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        result_path = generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        assert Path(result_path).name.startswith("overall_report_")
-
-    def test_custom_filename_used_verbatim(self, mock_docx_template, mock_inline_image, template_path, full_output_dir):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        result_path = generate_mnc_report(
-            template_path=template_path, output_dir=str(full_output_dir), filename="custom_name.docx"
-        )
-
-        assert Path(result_path) == Path(full_output_dir) / "custom_name.docx"
-
-    def test_defaults_are_zero_when_no_other_csvs_present(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["total_events"] == 0
-        assert ctx["no_of_foot_patrols"] == 0
-        assert ctx["total_foot_patrol_hours"] == 0.0
-        assert ctx["no_of_vehicle_patrols"] == 0
-        assert ctx["no_of_motor_patrols"] == 0
-        assert ctx["mara_conservancy_percentage"] == 0.0
-        assert ctx["night_patrols_percent"] == 0.0
-        assert ctx["total_livestock_predation_events"] == 0
-        assert ctx["total_wildlife_incidents"] == 0
-        assert ctx["patrol_efforts"] == []
-
-    def test_table_csv_loaded_as_list_of_records(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "patrol_purpose_summary",
-            pd.DataFrame({"purpose": ["night", "routine"], "no_of_patrols": [3, 7]}),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["patrol_purpose"] == [
-            {"purpose": "night", "no_of_patrols": 3},
-            {"purpose": "routine", "no_of_patrols": 7},
-        ]
-
-    def test_table_csv_nulls_filled_with_zero(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "overall_patrol_efforts",
-            pd.DataFrame({"no_of_patrols": [5, None]}),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["patrol_efforts"][1]["no_of_patrols"] == 0
-
-    def test_foot_patrol_efforts_are_summed(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "foot_patrol_efforts",
-            pd.DataFrame(
-                {
-                    "no_of_patrols": [2, 3],
-                    "duration_hrs": [1.5, 2.5],
-                    "distance_km": [4.0, 6.0],
-                    "average_speed": [1.0, 2.0],
-                }
-            ),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_foot_patrols"] == 5
-        assert ctx["total_foot_patrol_hours"] == 4.0
-        assert ctx["total_foot_patrol_distance"] == 10.0
-        assert ctx["average_foot_patrol_speed"] == 3.0
-
-    def test_mara_conservancy_percentage_extracted(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "patrol_coverage",
-            pd.DataFrame(
-                {
-                    "conservancy_name": ["Other Conservancy", "Mara North Conservancy"],
-                    "occupancy_percentage": [10.0, 87.65],
-                }
-            ),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["mara_conservancy_percentage"] == 87.65
-
-    def test_mara_conservancy_percentage_defaults_when_row_missing(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "patrol_coverage",
-            pd.DataFrame({"conservancy_name": ["Other Conservancy"], "occupancy_percentage": [10.0]}),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["mara_conservancy_percentage"] == 0.0
-
-    def test_patrol_purpose_percentages_computed_against_last_row_total(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        # The implementation treats the *last* row's no_of_patrols as the
-        # denominator, regardless of its purpose label.
-        write_csv(
-            full_output_dir,
-            "patrol_purpose_summary",
-            pd.DataFrame(
-                {
-                    "purpose": ["night", "routine", "joint", "total"],
-                    "no_of_patrols": [10, 20, 20, 50],
-                }
-            ),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["night_patrols_percent"] == pytest.approx(20.0)
-        assert ctx["routine_patrols_percent"] == pytest.approx(40.0)
-        assert ctx["joint_patrols_percent"] == pytest.approx(40.0)
-
-    def test_wildlife_incidents_summed_from_records_column(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        write_csv(
-            full_output_dir,
-            "wildlife_incidents_summary_table",
-            pd.DataFrame({"event_type": ["Fire", "Snare"], "records": [3, None]}),
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["total_wildlife_incidents"] == 3
-
-    def test_image_found_creates_inline_image(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-        (Path(full_output_dir) / "temperature_readings_over_time.png").touch()
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["temperature_chart"] is not None
-        mock_inline_image.assert_called()
-
-    def test_image_missing_context_value_is_none(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["temperature_chart"] is None
-
-    def test_missing_image_warning_printed_when_validate_images_true(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir, capsys
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir), validate_images=True)
-
-        assert "Image not found for temperature_chart" in capsys.readouterr().out
-
-    def test_missing_image_warning_suppressed_when_validate_images_false(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir, capsys
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir), validate_images=False)
-
-        assert "Image not found for temperature_chart" not in capsys.readouterr().out
-
-    def test_generated_by_sets_er_user(self, mock_docx_template, mock_inline_image, template_path, full_output_dir):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir), generated_by="jdoe")
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["er_user"] == "jdoe"
-
-    def test_generated_by_omitted_when_not_provided(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert "er_user" not in ctx
-
-    def test_time_period_formats_time_range_and_short_range(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        time_period = FakeTimeRange(
-            since=datetime(2024, 1, 1, tzinfo=timezone.utc),
-            until=datetime(2024, 1, 31, tzinfo=timezone.utc),
-            time_format="%Y-%m-%d",
-        )
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir), time_period=time_period)
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["time_range"] == "2024-01-01 to 2024-01-31"
-        assert ctx["time_period"] == "2024-01-01 - 2024-01-31"
-
-    def test_time_period_none_leaves_context_values_none(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir), time_period=None)
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["time_range"] is None
-        assert ctx["time_period"] is None
-
-    def test_ignores_files_in_nested_subdirectories(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        # os.walk descends into subdirectories, so a CSV placed in a nested
-        # folder is still discovered by file stem.
-        nested = Path(full_output_dir) / "nested"
-        nested.mkdir()
-        pd.DataFrame({"no_of_events": [7]}).to_csv(nested / "total_events_recorded_by_date.csv", index=False)
-
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["total_events"] == 7
-
-
-@patch("ecoscope_workflows_ext_mnc.tasks.reporting._overall_report.InlineImage")
-@patch("ecoscope_workflows_ext_mnc.tasks.reporting._overall_report.DocxTemplate")
-class TestGenerateMncReportOptionalCsvsMissing:
-    """Regression coverage for a real production crash: when the lion,
-    leopard, cheetah, cattle, balloon, or airstrip-maintenance summary CSV
-    is absent (e.g. because that species/activity had no records for the
-    reporting period), `_read_csv_safe` returns None, and the report used
-    to call `.rename()` on that None unconditionally, raising
-    AttributeError before ever reaching DocxTemplate.render. Each of these
-    should instead fall back to sane defaults.
-    """
-
-    def test_missing_lion_summary_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "overall_lion_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_lion_events"] == 0
-        assert ctx["common_lion_prides"] == "N/A"
-
-    def test_missing_leopard_summary_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "overall_leopard_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_leopard_sightings"] == 0
-        assert ctx["common_leopard_individuals"] == "N/A"
-
-    def test_missing_cheetah_summary_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "overall_cheetah_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_cheetah_events"] == 0
-        assert ctx["common_cheetah_individuals"] == "N/A"
-        assert ctx["individual_cheetah_summary"] == []
-
-    def test_cheetah_csv_missing_individuals_column_falls_back_to_raw_records(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        # df exists (and has "observations", so no_of_cheetah_events still
-        # computes) but lacks "Individuals" after rename: should populate
-        # individual_cheetah_summary from the raw rows instead of raising
-        # NameError on an unset `cheetah_df`.
-        write_csv(
-            full_output_dir, "overall_cheetah_summary_table", pd.DataFrame({"observations": [1, 2], "note": ["x", "y"]})
-        )
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_cheetah_events"] == 3
-        assert ctx["common_cheetah_individuals"] == "N/A"
-        assert ctx["individual_cheetah_summary"] == [
-            {"observations": 1, "note": "x"},
-            {"observations": 2, "note": "y"},
-        ]
-
-    def test_missing_cattle_summary_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "total_cattle_count_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_cow_events"] == 0
-        assert ctx["zone_stats"] == []
-
-    def test_missing_balloon_summary_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "balloon_landing_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["balloon_observations"] == []
-
-    def test_missing_airstrip_maintenance_csv_falls_back_to_defaults(
-        self, mock_docx_template, mock_inline_image, template_path, full_output_dir
-    ):
-        (Path(full_output_dir) / "airstrip_maintenance_summary_table.csv").unlink()
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(full_output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["airstrip_maintenance_observations"] == []
-
-    def test_all_six_optional_csvs_missing_at_once(
-        self, mock_docx_template, mock_inline_image, template_path, output_dir
-    ):
-        # output_dir (not full_output_dir) has none of the six optional
-        # CSVs at all -- this is the exact shape of the production crash.
-        mock_doc_instance = MagicMock()
-        mock_docx_template.return_value = mock_doc_instance
-
-        generate_mnc_report(template_path=template_path, output_dir=str(output_dir))
-
-        ctx = render_context(mock_docx_template, mock_doc_instance)
-        assert ctx["no_of_lion_events"] == 0
-        assert ctx["no_of_leopard_sightings"] == 0
-        assert ctx["no_of_cheetah_events"] == 0
-        assert ctx["no_of_cow_events"] == 0
-        assert ctx["zone_stats"] == []
-        assert ctx["balloon_observations"] == []
-        assert ctx["airstrip_maintenance_observations"] == []
+    text = _text(path)
+    assert not re.search(r"\{\{|\{%", text)
+    assert len(Document(path).inline_shapes) == _template_images()
