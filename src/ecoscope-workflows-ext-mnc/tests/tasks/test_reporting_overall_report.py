@@ -240,3 +240,40 @@ def test_report_renders_with_nothing_but_the_template(tmp_path):
     text = _text(path)
     assert not re.search(r"\{\{|\{%", text)
     assert len(Document(path).inline_shapes) == _template_images()
+
+
+def test_report_reads_saved_files_from_cloud_storage(outputs, tmp_path, monkeypatch):
+    """On ecoscope-web every saved file comes back as a private-bucket GCS read path.
+
+    Those only open through the authenticated GCS client (ext-custom's storage helpers);
+    an anonymous https download returns an AccessDenied page, not the file. Here the
+    bucket is a local folder behind the same helpers, and any plain download fails.
+    """
+    import ecoscope.io
+    from ecoscope_workflows_ext_custom.tasks.io import _storage
+
+    bucket = tmp_path / "bucket"
+    urls = []
+    for p in map(Path, outputs):
+        key = f"run-1/{p.name}"
+        (bucket / key).parent.mkdir(parents=True, exist_ok=True)
+        (bucket / key).write_bytes(p.read_bytes())
+        urls.append(f"https://storage.googleapis.com/results/{key}")
+
+    monkeypatch.setattr(_storage, "_gs_path", lambda uri: bucket / uri.removeprefix("gs://results/"))
+
+    def no_anonymous_download(*args, **kwargs):
+        raise AssertionError("saved files must be read through the GCS client")
+
+    monkeypatch.setattr(ecoscope.io, "download_file", no_anonymous_download)
+
+    out_dir = tmp_path / "results"
+    out_dir.mkdir()
+    path = (
+        task(generate_mnc_report)
+        .validate()
+        .call(template_path=load_mnc_file(TEMPLATE), files=urls, root_path=out_dir.as_uri())
+    )
+    text = _text(path)
+    assert "Pride B, Pride C, Pride A" in text and "Ranger A" in text and "65.9" in text
+    assert len(Document(path).inline_shapes) == _template_images() + len(IMAGES)
