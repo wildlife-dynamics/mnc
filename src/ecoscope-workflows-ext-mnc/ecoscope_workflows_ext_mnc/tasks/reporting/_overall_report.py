@@ -7,11 +7,13 @@ workflows, so this module maps each output of the overall report (a CSV or PNG, 
 name) onto the placeholder it fills.
 """
 
+import io
 import re
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 import pandas as pd
 from pydantic import Field
@@ -20,7 +22,8 @@ from wt_task.skip import SkippedDependencyFallback, SkipSentinel
 
 from ecoscope.platform.serde import _persist_bytes
 from ecoscope.platform.tasks.filter._filter import TimeRange
-from ecoscope_workflows_ext_custom.tasks.io._path_utils import download_remote_file, remove_file_scheme
+from ecoscope_workflows_ext_custom.tasks.io._path_utils import remove_file_scheme
+from ecoscope_workflows_ext_custom.tasks.io._storage import as_readable, read_bytes
 
 # Template image placeholder -> file name (without extension) of the PNG that fills it.
 IMAGES: dict[str, str] = {
@@ -148,23 +151,25 @@ def _flatten(files: Iterable[Any]) -> list[str]:
 
 
 def _stem(path: str) -> str:
-    return _HASH_PREFIX.sub("", Path(remove_file_scheme(path)).stem)
+    # GCS read paths are percent-encoded URLs; the name is matched decoded.
+    return _HASH_PREFIX.sub("", Path(unquote(remove_file_scheme(path))).stem)
 
 
-def _local(path: str) -> str:
-    """A local copy of a saved file: results on cloud storage are read back over https."""
-    return remove_file_scheme(download_remote_file(path, suffix=Path(path).suffix or None))
+# Saved files are read with ext-custom's storage helpers, never a plain https download: on
+# ecoscope-web the results bucket is private, so its https://storage.googleapis.com/... read
+# paths only open through the authenticated GCS client (an anonymous request gets an
+# AccessDenied page back, not the file).
 
 
 def _fit_image(path: str, out_dir: Path) -> str:
     """A copy of a picture sized for the page: at most IMAGE_MAX_PX wide, PNG or JPEG."""
     from PIL import Image
 
-    with Image.open(path) as src:
+    with Image.open(io.BytesIO(read_bytes(path))) as src:
         im = src.convert("RGBA")
     if im.width > IMAGE_MAX_PX:
         im = im.resize((IMAGE_MAX_PX, round(im.height * IMAGE_MAX_PX / im.width)), Image.LANCZOS)
-    out = out_dir / f"{Path(path).stem}.png"
+    out = out_dir / f"{_stem(path)}.png"
     im.save(out, optimize=True)
     if out.stat().st_size <= PNG_MAX_BYTES:
         return str(out)
@@ -180,7 +185,7 @@ def _read_csv(csvs: dict[str, str], stem: str) -> pd.DataFrame | None:
     if stem not in csvs:
         return None
     try:
-        return pd.read_csv(_local(csvs[stem]))
+        return pd.read_csv(io.BytesIO(read_bytes(csvs[stem])))
     except Exception as e:  # an unreadable table leaves its part of the report empty
         print(f"Warning: could not read {stem}.csv: {e}")
         return None
@@ -324,15 +329,13 @@ def generate_mnc_report(
     csvs = {_stem(p): p for p in paths if p.lower().endswith(".csv")}
     pngs = {_stem(p): p for p in paths if p.lower().endswith(".png")}
 
-    tpl = DocxTemplate(_local(template_path))
+    tpl = DocxTemplate(as_readable(template_path))
     ctx = build_report_context(csvs)
     with tempfile.TemporaryDirectory() as tmp:
         for placeholder, stem in IMAGES.items():
             # Width only, so maps and charts keep their shape.
             ctx[placeholder] = (
-                InlineImage(tpl, _fit_image(_local(pngs[stem]), Path(tmp)), width=Cm(IMAGE_WIDTH_CM))
-                if stem in pngs
-                else ""
+                InlineImage(tpl, _fit_image(pngs[stem], Path(tmp)), width=Cm(IMAGE_WIDTH_CM)) if stem in pngs else ""
             )
 
         ctx["er_user"] = generated_by
